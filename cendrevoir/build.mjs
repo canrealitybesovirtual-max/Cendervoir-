@@ -1,0 +1,527 @@
+// Cendrevoir step 1: plan.mjs -> blockout geometry (per material, per 80 x 100 m chunk) and colliders.
+// buildTown(THREE) runs in the browser and in Node (tests). Geometry is non-indexed triangle soup with
+// world-space UVs, so every surface gets the same texel density (pixel rule: 32 texels per metre).
+// Every face is written with the direction it must face; Acc.tri flips the winding when needed.
+import * as P from './plan.mjs';
+import { buildChurch } from './church.mjs';
+import { buildNave } from './nave.mjs';
+import { buildHouses } from './kit.mjs';
+import { buildInterior } from './interior.mjs';
+
+const { CANAL, BRIDGES, BRIDGE, STAIRS, STAIR, TOWN, PARK, PARK_STAIR, FEATURES } = P;
+
+// metres per texture repeat; the canvases in tex.mjs are 32 px per metre
+export const TILE = { i_floor: 1, i_terra: 1, i_tile: 1, i_boards: 1, i_flags: 2, i_ashlar: 4, i_stain: 2, i_damier: 0.66, i_mosaic: 1, i_wall: 2, i_wood: 2, i_zinc: 2, i_plain: 1, glazing: 2, setts: 2, flags: 2, grass: 2, wharf: 2, brick: 2, quay: 2, stone: 4, plaster: 2, roof: 2, door: 2, metal: 2, wood: 2, bed: 4, water: 4, far: 8, hills: 64, sandstone: 4, glaze: 3.75, glass: 2, louvre: 1, openwork: 2 };
+
+const CHUNK_W = 80, CHUNK_D = 100;
+export function chunkOf(x, z) {
+  if (x < TOWN.x0 - 2 || x > TOWN.x1 + 2 || z < TOWN.z0 - 2 || z > TOWN.z1 + 2) return 'far';
+  const i = Math.min(2, Math.max(0, Math.floor((x - TOWN.x0) / CHUNK_W))), j = Math.min(2, Math.max(0, Math.floor((z - TOWN.z0) / CHUNK_D)));
+  return `${i}${j}`;
+}
+
+// colours are given in sRGB hex; vertex colours are linear
+export function hexRGB(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255].map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); }
+const WHITE = [1, 1, 1], UP = [0, 1, 0], DOWN = [0, -1, 0];
+
+// ---------------------------------------------------------------- triangle accumulator
+class Acc {
+  constructor() { this.parts = new Map(); this.tris = 0; }
+  bucket(mat, key) { const k = mat + '|' + key; let b = this.parts.get(k); if (!b) this.parts.set(k, b = { mat, chunk: key, p: [], n: [], u: [], c: [] }); return b; }
+  // one flat triangle; `face` = the direction it must face (winding flipped to match)
+  tri(mat, a, b, c, col = WHITE, face = null, chunk = null) {
+    let ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx; const l = Math.hypot(nx, ny, nz); if (l < 1e-9) return;
+    nx /= l; ny /= l; nz /= l;
+    if (face && nx * face[0] + ny * face[1] + nz * face[2] < 0) { const t = b; b = c; c = t; nx = -nx; ny = -ny; nz = -nz; }
+    const B = this.bucket(mat, chunk ?? chunkOf((a[0] + b[0] + c[0]) / 3, (a[2] + b[2] + c[2]) / 3)), T = TILE[mat] || 2;
+    for (const v of [a, b, c]) { B.p.push(v[0], v[1], v[2]); B.n.push(nx, ny, nz); const [s, t] = uvOf(v, nx, ny, nz); B.u.push(s / T, t / T); this.col(B, col, v, nx, ny, nz); }
+    this.tris++;
+  }
+  // vertex colour; with a `shade` hook set (interiors: baked light) the colour is lit per vertex
+  col(B, col, v, nx, ny, nz) { if (this.shade) { const k = this.shade(v, nx, ny, nz); B.c.push(col[0] * k[0], col[1] * k[1], col[2] * k[2]); } else B.c.push(col[0], col[1], col[2]); }
+  quad(mat, a, b, c, d, col, face, chunk) { this.tri(mat, a, b, c, col, face, chunk); this.tri(mat, a, c, d, col, face, chunk); }
+  // a triangle with given texture coordinates (atlas parts: the house kit)
+  triUV(mat, a, b, c, ta, tb, tc, col = WHITE, face = null, chunk = null) {
+    let ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx; const l = Math.hypot(nx, ny, nz); if (l < 1e-9) return;
+    nx /= l; ny /= l; nz /= l;
+    if (face && nx * face[0] + ny * face[1] + nz * face[2] < 0) { let t = b; b = c; c = t; t = tb; tb = tc; tc = t; nx = -nx; ny = -ny; nz = -nz; }
+    const B = this.bucket(mat, chunk ?? chunkOf((a[0] + b[0] + c[0]) / 3, (a[2] + b[2] + c[2]) / 3));
+    for (const [v, t] of [[a, ta], [b, tb], [c, tc]]) { B.p.push(v[0], v[1], v[2]); B.n.push(nx, ny, nz); B.u.push(t[0], t[1]); this.col(B, col, v, nx, ny, nz); }
+    this.tris++;
+  }
+}
+// world-space UV: floors (x, z); walls (along the wall, y); slopes (along the ridge, up the slope)
+function uvOf(v, nx, ny, nz) {
+  if (Math.abs(ny) > 0.92) return [v[0], v[2]];
+  let hx = -nz, hz = nx; const hl = Math.hypot(hx, hz); hx /= hl; hz /= hl;
+  const sx = ny * hz, sy = nz * hx - nx * hz, sz = -ny * hx, sl = Math.hypot(sx, sy, sz);
+  return [v[0] * hx + v[2] * hz, (v[0] * sx + v[1] * sy + v[2] * sz) / sl];
+}
+
+// oriented box: centre (x, z), unit u = (ux, uz), n = (-uz, ux); half sizes hw (u), hd (n); y0..y1
+// faces: t top, b bottom, s (-n), n (+n), w (-u), e (+u)
+function obox(A, mat, x, z, ux, uz, hw, hd, y0, y1, col = WHITE, faces = 'tnsew') {
+  const nx = -uz, nz = ux, Q = (a, b, y) => [x + ux * a + nx * b, y, z + uz * a + nz * b];
+  if (faces.includes('t')) A.quad(mat, Q(-hw, -hd, y1), Q(-hw, hd, y1), Q(hw, hd, y1), Q(hw, -hd, y1), col, UP);
+  if (faces.includes('b')) A.quad(mat, Q(-hw, -hd, y0), Q(-hw, hd, y0), Q(hw, hd, y0), Q(hw, -hd, y0), col, DOWN);
+  if (faces.includes('s')) A.quad(mat, Q(-hw, -hd, y0), Q(-hw, -hd, y1), Q(hw, -hd, y1), Q(hw, -hd, y0), col, [-nx, 0, -nz]);
+  if (faces.includes('n')) A.quad(mat, Q(-hw, hd, y0), Q(-hw, hd, y1), Q(hw, hd, y1), Q(hw, hd, y0), col, [nx, 0, nz]);
+  if (faces.includes('w')) A.quad(mat, Q(-hw, -hd, y0), Q(-hw, -hd, y1), Q(-hw, hd, y1), Q(-hw, hd, y0), col, [-ux, 0, -uz]);
+  if (faces.includes('e')) A.quad(mat, Q(hw, -hd, y0), Q(hw, -hd, y1), Q(hw, hd, y1), Q(hw, hd, y0), col, [ux, 0, uz]);
+}
+const abox = (A, mat, x0, z0, x1, z1, y0, y1, col, faces) => obox(A, mat, (x0 + x1) / 2, (z0 + z1) / 2, 1, 0, (x1 - x0) / 2, (z1 - z0) / 2, y0, y1, col, faces);
+
+// ---------------------------------------------------------------- colliders (plain data; index.html makes the Rapier bodies)
+// { t: 'box', c: [x, y, z], h: [hx, hy, hz], yaw } | { t: 'mesh', v, i } | { t: 'cyl', c, r, hh }
+function colBox(list, x, z, ux, uz, hw, hd, y0, y1, tag) { list.push({ t: 'box', c: [x, (y0 + y1) / 2, z], h: [hw, (y1 - y0) / 2, hd], yaw: Math.atan2(-uz, ux), tag }); }
+const colABox = (list, x0, z0, x1, z1, y0, y1, tag) => colBox(list, (x0 + x1) / 2, (z0 + z1) / 2, 1, 0, (x1 - x0) / 2, (z1 - z0) / 2, y0, y1, tag);
+
+// ---------------------------------------------------------------- ground (0.5 m raster of surfaces, greedy quads)
+const SURF = { none: 0, setts: 1, flags: 2, grass: 3 }, SURF_NAME = ['', 'setts', 'flags', 'grass'];
+const inCanal = (x, z) => Math.abs(z) < (x < CANAL.wharfX[1] ? CANAL.wharf : CANAL.water);
+const inParkMesh = (x, z) => x > PARK.x0 && x < PARK.x1 && z > PARK.z0 - 1.2 && z < PARK.z1;
+function surfaceAt(x, z, plots) {
+  if (inParkMesh(x, z) || inCanal(x, z)) return SURF.none;
+  for (const s of P.SPACES) if (s.kind !== 'park' && P.inRect(s.rect, x, z)) return SURF[s.surface];
+  for (const w of P.WAYS) if (P.inWay(w, x, z)) return SURF.setts;
+  for (const p of plots) if (P.inObb(p, x, z, 0.3)) return SURF.setts;      // under buildings (hidden)
+  return SURF.grass;                                                       // yards and gardens
+}
+function buildGround(A, plots) {
+  const C = 0.5, NX = Math.round((TOWN.x1 - TOWN.x0) / C), NZ = Math.round((TOWN.z1 - TOWN.z0) / C), g = new Uint8Array(NX * NZ);
+  for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) g[j * NX + i] = surfaceAt(TOWN.x0 + (i + 0.5) * C, TOWN.z0 + (j + 0.5) * C, plots);
+  // quads at most 8 m on a side: very large triangles crossing the near plane lose depth precision on some GPUs
+  const used = new Uint8Array(NX * NZ), cw = CHUNK_W / C, cd = CHUNK_D / C, MAXQ = 16;
+  for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
+    const k = j * NX + i, s = g[k]; if (!s || used[k]) continue;
+    const xw = Math.round((CANAL.wharfX[1] - TOWN.x0) / C), side = c => (c < xw) === (i < xw);     // the quay line changes at the wharf end
+    let i1 = i; while (i1 + 1 < NX && i1 + 1 - i < MAXQ && g[j * NX + i1 + 1] === s && !used[j * NX + i1 + 1] && Math.floor((i1 + 1) / cw) === Math.floor(i / cw) && side(i1 + 1)) i1++;
+    let j1 = j;
+    grow: while (j1 + 1 < NZ && j1 + 1 - j < MAXQ && Math.floor((j1 + 1) / cd) === Math.floor(j / cd)) {
+      for (let a = i; a <= i1; a++) { const q = (j1 + 1) * NX + a; if (g[q] !== s || used[q]) break grow; }
+      j1++;
+    }
+    for (let b = j; b <= j1; b++) for (let a = i; a <= i1; a++) used[b * NX + a] = 1;
+    const x0 = TOWN.x0 + i * C, x1 = TOWN.x0 + (i1 + 1) * C;
+    let z0 = TOWN.z0 + j * C, z1 = TOWN.z0 + (j1 + 1) * C;
+    const q = x1 <= CANAL.wharfX[1] + 1e-6 ? CANAL.wharf : CANAL.water;            // the street stops at the quay wall's face
+    if (z0 < q && z1 > q) z0 = q; if (z0 < -q && z1 > -q) z1 = -q;
+    A.quad(SURF_NAME[s], [x0, 0, z0], [x0, 0, z1], [x1, 0, z1], [x1, 0, z0], WHITE, UP);
+  }
+}
+
+// ---------------------------------------------------------------- the Belvedere hill and its stair
+function buildPark(A, cols) {
+  const x0 = PARK.x0, x1 = PARK.x1, z0 = PARK.z0 - 1.2, z1 = PARK.z1, nx = Math.round((x1 - x0) / 1.5);
+  // z rows in three even runs that end on the embankment's two kinks (its top and foot), about 1.5 m apart
+  const ZS = [z0]; for (const [a, b] of [[z0, PARK.zTop], [PARK.zTop, PARK.zFoot], [PARK.zFoot, z1]]) { const m = Math.max(1, Math.round((b - a) / 1.5)); for (let k = 1; k <= m; k++) ZS.push(a + (b - a) * k / m); }
+  const nz = ZS.length - 1, X = i => x0 + (x1 - x0) * i / nx, Z = j => ZS[j], v = [], idx = [];
+  for (let j = 0; j <= nz; j++) for (let i = 0; i <= nx; i++) v.push(X(i), P.terrainY(X(i), Z(j)), Z(j));
+  const V = k => [v[3 * k], v[3 * k + 1], v[3 * k + 2]];
+  for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
+    const a = j * (nx + 1) + i, b = a + 1, c = a + nx + 1, d = c + 1;
+    A.tri('grass', V(a), V(c), V(d), WHITE, UP); A.tri('grass', V(a), V(d), V(b), WHITE, UP);
+    idx.push(a, c, d, a, d, b);
+  }
+  cols.push({ t: 'mesh', v: new Float32Array(v), i: new Uint32Array(idx), tag: 'park' });
+  // the stone stair on the main line: one 15 cm riser wherever the hill has risen 15 cm
+  // uniform flights: 15 cm risers, treads as long as the face allows (30 cm for the 9 m terrace over 18 m)
+  const n = Math.round(PARK.top / PARK_STAIR.riser), hw = PARK_STAIR.w / 2, tread = (PARK.zFoot - PARK.zTop) / n;
+  let zf = PARK.zFoot;
+  for (let k = 1; k <= n; k++) {
+    const y = k * PARK_STAIR.riser, zb = PARK.zFoot - k * tread;
+    abox(A, 'stone', -hw, zb, hw, zf, -0.3, y, WHITE, k === n ? 'tnsew' : 'tnew');        // solid to the ground; risers face the climber (+z)
+    colABox(cols, -hw, zb, hw, zf, -0.3, y, 'park stair');
+    zf = zb;
+  }
+  // low cheek walls beside the stair: one sloped wall with a coping 0.55 m above the steps; the colliders follow
+  // the coping line over the wall's whole length (40 boxes, each as high as its upper end)
+  const zF = PARK.zFoot + 0.3, zT = PARK.zTop - 0.3, yF = 0.55, yT = PARK.top + 0.55, NC = 40;
+  for (const sx of [-1, 1]) {
+    const xa = sx > 0 ? hw : -hw - 0.35, xb = sx > 0 ? hw + 0.35 : -hw;
+    let zp = zF;
+    for (let k = 1; k <= NC; k++) {
+      const zz = zF + (zT - zF) * k / NC, top = yF + (yT - yF) * (zF - zz) / (zF - zT);
+      colABox(cols, xa, zz, xb, zp, -0.5, top, 'cheek wall');
+      zp = zz;
+    }
+    const out = [sx, 0, 0], inn = [-sx, 0, 0], up = [0, (zF - zT), PARK.top], yb = P.terrainY(0, zT) - 0.3;   // coping faces up and toward the foot
+    A.quad('stone', [xa, -0.3, zF], [xa, yF, zF], [xa, yT, zT], [xa, -0.3, zT], WHITE, sx > 0 ? inn : out);
+    A.quad('stone', [xb, -0.3, zF], [xb, yF, zF], [xb, yT, zT], [xb, -0.3, zT], WHITE, sx > 0 ? out : inn);
+    A.quad('stone', [xa, yF, zF], [xb, yF, zF], [xb, yT, zT], [xa, yT, zT], WHITE, up);
+    A.quad('stone', [xa, -0.3, zF], [xa, yF, zF], [xb, yF, zF], [xb, -0.3, zF], WHITE, [0, 0, 1]);
+    A.quad('stone', [xa, yb, zT], [xa, yT, zT], [xb, yT, zT], [xb, yb, zT], WHITE, [0, 0, -1]);
+  }
+}
+
+// ---------------------------------------------------------------- simple railing: posts every 1.2 m + top rail
+function railing(A, cols, x0, z0, x1, z1, y0, y1, h = 1.0) {
+  const L = Math.hypot(x1 - x0, z1 - z0); if (L < 0.2) return;
+  const ux = (x1 - x0) / L, uz = (z1 - z0) / L, n = Math.max(1, Math.round(L / 1.2)), nx = -uz, nz = ux;
+  for (let k = 0; k <= n; k++) { const t = k / n; obox(A, 'metal', x0 + (x1 - x0) * t, z0 + (z1 - z0) * t, ux, uz, 0.025, 0.025, y0 + (y1 - y0) * t, y0 + (y1 - y0) * t + h, WHITE, 'tnsew'); }
+  const a = [x0, y0 + h, z0], b = [x1, y1 + h, z1], d = 0.03, off = (p, s, dy) => [p[0] + nx * d * s, p[1] + dy, p[2] + nz * d * s];
+  A.quad('metal', off(a, -1, -0.06), off(a, -1, 0.02), off(b, -1, 0.02), off(b, -1, -0.06), WHITE, [-nx, 0, -nz]);
+  A.quad('metal', off(a, 1, -0.06), off(a, 1, 0.02), off(b, 1, 0.02), off(b, 1, -0.06), WHITE, [nx, 0, nz]);
+  A.quad('metal', off(a, -1, 0.02), off(a, 1, 0.02), off(b, 1, 0.02), off(b, -1, 0.02), WHITE, UP);
+  const segs = Math.abs(y1 - y0) < 0.01 ? 1 : Math.max(2, Math.round(L / 0.6));
+  for (let k = 0; k < segs; k++) {
+    const t0 = k / segs, t1 = (k + 1) / segs, lo = Math.min(y0 + (y1 - y0) * t0, y0 + (y1 - y0) * t1);
+    colBox(cols, x0 + (x1 - x0) * (t0 + t1) / 2, z0 + (z1 - z0) * (t0 + t1) / 2, ux, uz, L / segs / 2, 0.06, lo - 0.2, lo + Math.abs(y1 - y0) / segs + h + 0.1, 'railing');
+  }
+}
+
+// a rectangle less some holes, as rectangles (strips across x, then the pieces of each strip)
+function subRects([x0, z0, x1, z1], holes) {
+  if (!holes.length) return [[x0, z0, x1, z1]];
+  const zs = [...new Set([z0, z1, ...holes.flatMap(h => [h[1], h[3]])])].filter(z => z >= z0 && z <= z1).sort((a, b) => a - b), out = [];
+  for (let i = 0; i + 1 < zs.length; i++) {
+    const za = zs[i], zb = zs[i + 1], cut = holes.filter(h => h[1] <= za + 1e-6 && h[3] >= zb - 1e-6).sort((a, b) => a[0] - b[0]);
+    let x = x0; for (const h of cut) { if (h[0] > x) out.push([x, za, h[0], zb]); x = Math.max(x, h[2]); } if (x < x1) out.push([x, za, x1, zb]);
+  }
+  return out;
+}
+const CELLARS = P.INTERIORS.filter(I => I.type === 'cellar').map(I => ({ I, ...P.cellarOf(I) }));
+
+// ---------------------------------------------------------------- the canal
+function buildCanal(A, cols) {
+  const { water, wharf, yWharf, yWater, yWaterLow, yBed, parapetT, parapetH } = CANAL, [wx0, wx1] = CANAL.wharfX;
+  const lx1 = CANAL.gates[1][0];
+  for (const s of [-1, 1]) {
+    const Zw = s * wharf, Ze = s * water, toC = [0, 0, -s];
+    // quay wall, with the cellar doors cut through it (a stone surround outside; the room is interior.mjs)
+    const cuts = CELLARS.filter(K => Math.sign(K.door.p[1]) === s).map(K => [K.door.p[0] - K.c.door[0] / 2, K.door.p[0] + K.c.door[0] / 2, yWharf + K.c.door[1], K]).sort((a, b) => a[0] - b[0]);
+    let qx = wx0;
+    for (const [c0, c1, ch, K] of cuts) {
+      A.quad('quay', [qx, yWharf, Zw], [qx, 0, Zw], [c0, 0, Zw], [c0, yWharf, Zw], WHITE, toC);
+      A.quad('quay', [c0, ch, Zw], [c0, 0, Zw], [c1, 0, Zw], [c1, ch, Zw], WHITE, toC);
+      colABox(cols, qx, s < 0 ? -wharf - 1 : wharf, c0, s < 0 ? -wharf : wharf + 1, yWharf, 0, 'quay wall');
+      colABox(cols, c0, s < 0 ? -wharf - 1 : wharf, c1, s < 0 ? -wharf : wharf + 1, ch, 0, 'quay wall over a cellar door');
+      const t = K.c.front, rd = t - 0.06, sz = z => s * (wharf + z);                                       // reveal through the wall
+      A.quad('quay', [c0, yWharf, sz(0)], [c0, ch, sz(0)], [c0, ch, sz(rd)], [c0, yWharf, sz(rd)], WHITE, [1, 0, 0]);
+      A.quad('quay', [c1, yWharf, sz(0)], [c1, ch, sz(0)], [c1, ch, sz(rd)], [c1, yWharf, sz(rd)], WHITE, [-1, 0, 0]);
+      A.quad('quay', [c0, ch, sz(0)], [c1, ch, sz(0)], [c1, ch, sz(rd)], [c0, ch, sz(rd)], WHITE, DOWN);
+      const zb = (a, b, x0, x1, ya, yb, f) => abox(A, 'stone', x0, Math.min(sz(a), sz(b)), x1, Math.max(sz(a), sz(b)), ya, yb, WHITE, f);
+      const face = s > 0 ? 'stwe' : 'ntwe';                                                                                                 // the side toward the canal
+      for (const [a, b, ya, yb] of [[c0 - 0.22, c0, yWharf, ch], [c1, c1 + 0.22, yWharf, ch], [c0 - 0.22, c1 + 0.22, ch, ch + 0.32]]) zb(-0.04, 0, a, b, ya, yb, face);
+      zb(-0.06, 0, K.door.p[0] - 0.14, K.door.p[0] + 0.14, ch - 0.02, ch + 0.38, face);                                                    // keystone
+      zb(0, rd, c0, c1, yWharf, yWharf + 0.03, 't');                                                                                       // threshold
+      qx = c1;
+    }
+    A.quad('quay', [qx, yWharf, Zw], [qx, 0, Zw], [wx1, 0, Zw], [wx1, yWharf, Zw], WHITE, toC);
+    A.quad('wharf', [wx0, yWharf, Ze], [wx0, yWharf, Zw], [wx1, yWharf, Zw], [wx1, yWharf, Ze], WHITE, UP); // wharf
+    A.quad('quay', [wx0, yBed, Ze], [wx0, yWharf, Ze], [wx1, yWharf, Ze], [wx1, yBed, Ze], WHITE, toC);    // wharf edge
+    A.quad('quay', [wx1, yWharf, Ze], [wx1, 0, Ze], [wx1, 0, Zw], [wx1, yWharf, Zw], WHITE, [-1, 0, 0]);   // wharf end at the lock
+    A.quad('quay', [wx1, yBed, Ze], [wx1, 0, Ze], [lx1, 0, Ze], [lx1, yBed, Ze], WHITE, toC);              // lock chamber wall
+    const zlo = Math.min(Ze, Zw), zhi = Math.max(Ze, Zw);
+    colABox(cols, wx0, zlo, wx1, zhi, yBed, yWharf, 'wharf');
+    colABox(cols, qx, s < 0 ? -wharf - 1 : wharf, wx1, s < 0 ? -wharf : wharf + 1, yWharf, 0, 'quay wall');
+    colABox(cols, wx1, zlo, lx1, zhi, yBed, 0, 'lock wall');
+    // no falling into the water from the wharf (boats and ladders come with step 5)
+    colABox(cols, wx0, s < 0 ? -water - 0.1 : water - 0.05, wx1, s < 0 ? -water + 0.05 : water + 0.1, yWharf, yWharf + 1.1, 'water edge');
+    // parapet along the street, open at the bridges and the stair landings
+    const gaps = [...BRIDGES.map(b => [b.x - b.w / 2, b.x + b.w / 2]), ...STAIRS.filter(t => t.side === s).map(t => [t.xs - STAIR.w, t.xs])].sort((a, b) => a[0] - b[0]);
+    let x = wx0;
+    for (const [g0, g1] of [...gaps, [wx1, Infinity]]) {
+      if (g0 - x > 0.05) {
+        const zz = s * (wharf + parapetT / 2);
+        obox(A, 'stone', (x + g0) / 2, zz, 1, 0, (g0 - x) / 2, parapetT / 2, 0, parapetH, WHITE, 'tnsew');
+        colBox(cols, (x + g0) / 2, zz, 1, 0, (g0 - x) / 2, parapetT / 2, 0, parapetH + 0.3, 'parapet');
+      }
+      x = Math.max(x, g1);
+    }
+    // the parapet turns along the lock chamber as a railing (gaps for the two footbridges)
+    const L = CANAL.lock, rz = s * (water + 0.08);
+    for (const [r0, r1] of [[wx1, L.x0 - L.walk / 2], [L.x0 + L.walk / 2, L.x1 - L.walk / 2], [L.x1 + L.walk / 2, lx1]]) railing(A, cols, r0, rz, r1, rz, 0, 0);
+    railing(A, cols, wx1 + 0.05, s * (wharf + parapetT), wx1 + 0.05, rz, 0, 0);
+  }
+  // water: upper pool to the lower lock gate, lower pool beyond; the bed under both
+  A.quad('water', [TOWN.x0, yWater, -water], [TOWN.x0, yWater, water], [CANAL.lock.x1, yWater, water], [CANAL.lock.x1, yWater, -water], WHITE, UP);
+  A.quad('water', [CANAL.lock.x1, yWaterLow, -water], [CANAL.lock.x1, yWaterLow, water], [TOWN.x1, yWaterLow, water], [TOWN.x1, yWaterLow, -water], WHITE, UP);
+  A.quad('bed', [TOWN.x0, yBed, -water], [TOWN.x0, yBed, water], [TOWN.x1, yBed, water], [TOWN.x1, yBed, -water], WHITE, UP);
+  // lock gates (leaves drawn closed straight across) and their footbridges with handrails
+  for (const g of [CANAL.lock.x0, CANAL.lock.x1]) {
+    const w2 = CANAL.lock.walk / 2;
+    abox(A, 'wood', g - 0.22, -water, g + 0.22, water, yBed, -0.2, WHITE, 'tew');
+    abox(A, 'metal', g - w2, -water, g + w2, water, -0.12, 0.02, WHITE, 'tbew');
+    colABox(cols, g - w2, -water, g + w2, water, -0.4, 0.02, 'footbridge');
+    for (const sx of [-1, 1]) railing(A, cols, g + sx * (w2 - 0.04), -water, g + sx * (w2 - 0.04), water, 0.02, 0.02);
+  }
+}
+
+// ---------------------------------------------------------------- bridges (stone, arch over the water, small arches over the wharves)
+function buildBridges(A, cols, THREE) {
+  const { wharf, water, yBed, parapetT } = CANAL, { hump, wharfArchR: r, waterSpring, waterCrown, pier } = BRIDGE;
+  const deckY = z => hump * Math.cos(Math.PI * Math.max(-wharf, Math.min(wharf, z)) / (2 * wharf)) ** 2;
+  for (const b of BRIDGES) {
+    const sh = new THREE.Shape(), springW = -0.4 - r, zp = water - pier;
+    const arc = (cz, cy, R, a0, a1, n) => { for (let k = 1; k <= n; k++) { const a = a0 + (a1 - a0) * k / n; sh.lineTo(cz + R * Math.cos(a), cy + R * Math.sin(a)); } };
+    sh.moveTo(-wharf, 0);
+    for (let k = 1; k <= 16; k++) { const z = -wharf + 2 * wharf * k / 16; sh.lineTo(z, deckY(z)); }
+    sh.lineTo(wharf, springW);
+    arc((wharf + water) / 2, springW, (wharf - water) / 2, 0, Math.PI, 10);
+    sh.lineTo(water, yBed); sh.lineTo(zp, yBed); sh.lineTo(zp, waterSpring);
+    const span = 2 * zp, rise = waterCrown - waterSpring, R = (span * span / 4 + rise * rise) / (2 * rise), cy = waterCrown - R, a = Math.asin(zp / R);
+    arc(0, cy, R, Math.PI / 2 - a, Math.PI / 2 + a, 16);
+    sh.lineTo(-zp, yBed); sh.lineTo(-water, yBed); sh.lineTo(-water, springW);
+    arc(-(wharf + water) / 2, springW, (wharf - water) / 2, 0, Math.PI, 10);
+    sh.lineTo(-wharf, 0);
+    const g = new THREE.ExtrudeGeometry(sh, { depth: b.w, bevelEnabled: false, curveSegments: 1, steps: 1 });
+    // shape (u, v) -> world (z, y); extrusion -> world x (rotation of +90 deg about y, so windings stay outward)
+    g.applyMatrix4(new THREE.Matrix4().set(0, 0, 1, b.x - b.w / 2, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 1));
+    const ng = g.index ? g.toNonIndexed() : g, pa = ng.getAttribute('position'), V = k => [pa.getX(k), pa.getY(k), pa.getZ(k)];
+    for (let k = 0; k < pa.count; k += 3) A.tri('stone', V(k), V(k + 1), V(k + 2));
+    cols.push({ t: 'mesh', v: new Float32Array(pa.array), i: Uint32Array.from({ length: pa.count }, (_, k) => k), tag: 'bridge ' + b.id });
+    g.dispose(); if (ng !== g) ng.dispose();
+    // parapets following the hump, 0.95 m over the deck, joining the quay parapets
+    for (const sx of [-1, 1]) {
+      const xc = b.x + sx * (b.w / 2 - parapetT / 2), h2 = parapetT / 2, Z1 = wharf + parapetT, n = 14;
+      for (let k = 0; k < n; k++) {
+        const za = -Z1 + 2 * Z1 * k / n, zb = -Z1 + 2 * Z1 * (k + 1) / n, ya = deckY(za), yb = deckY(zb);
+        A.quad('stone', [xc - h2, ya, za], [xc - h2, ya + 0.95, za], [xc - h2, yb + 0.95, zb], [xc - h2, yb, zb], WHITE, [-1, 0, 0]);
+        A.quad('stone', [xc + h2, ya, za], [xc + h2, ya + 0.95, za], [xc + h2, yb + 0.95, zb], [xc + h2, yb, zb], WHITE, [1, 0, 0]);
+        A.quad('stone', [xc - h2, ya + 0.95, za], [xc + h2, ya + 0.95, za], [xc + h2, yb + 0.95, zb], [xc - h2, yb + 0.95, zb], WHITE, UP);
+      }
+      for (const s of [-1, 1]) A.quad('stone', [xc - h2, 0, s * Z1], [xc - h2, 0.95, s * Z1], [xc + h2, 0.95, s * Z1], [xc + h2, 0, s * Z1], WHITE, [0, 0, s]);
+      colBox(cols, xc, 0, 1, 0, h2, Z1, -0.2, hump + 1.25, 'bridge parapet');
+    }
+  }
+}
+
+// ---------------------------------------------------------------- wharf stairs (along the quay wall, landing through the parapet)
+function buildStairs(A, cols) {
+  const { wharf, yWharf } = CANAL, rise = -yWharf / STAIR.risers;
+  for (const s of STAIRS) {
+    const za = Math.min(s.side * (wharf - STAIR.w), s.side * wharf), zb = Math.max(s.side * (wharf - STAIR.w), s.side * wharf);
+    abox(A, 'stone', s.xs - STAIR.w, za, s.xs, zb, yWharf, 0, WHITE, 'tnsew');
+    colABox(cols, s.xs - STAIR.w, za, s.xs, zb, yWharf, 0, 'stair landing');
+    for (let k = 1; k < STAIR.risers; k++) {
+      const x0 = s.xs + (k - 1) * STAIR.tread, y = -k * rise;
+      abox(A, 'stone', x0, za, x0 + STAIR.tread, zb, yWharf, y, WHITE, 'tnse');
+      colABox(cols, x0, za, x0 + STAIR.tread, zb, yWharf - 0.01, y, 'stair');
+    }
+    const zr = s.side * (wharf - STAIR.w + 0.05), run = P.stairRun();
+    railing(A, cols, s.xs - STAIR.w + 0.05, zr, s.xs, zr, 0, 0);                          // landing, canal side
+    railing(A, cols, s.xs, zr, s.xs + run, zr, -rise, yWharf);                            // down the flight
+    railing(A, cols, s.xs - STAIR.w + 0.05, zr, s.xs - STAIR.w + 0.05, s.side * wharf, 0, 0); // landing, west end
+  }
+}
+
+// ---------------------------------------------------------------- buildings (blockout: walls and roofs)
+function roofOf(A, p, rc, col) {
+  const { cx, cz, ux, uz, hw, hd, eaves: e } = p, nx = -uz, nz = ux, tan = Math.tan(p.pitch * Math.PI / 180);
+  const Pt = (a, b, y) => [cx + ux * a + nx * b, y, cz + uz * a + nz * b];
+  const out = (a, b, up = 0.6) => [ux * a + nx * b, up, uz * a + nz * b];         // outward-and-up facing hint
+  if (p.roof === 'flat') { A.quad('roof', Pt(-hw, -hd, e), Pt(-hw, hd, e), Pt(hw, hd, e), Pt(hw, -hd, e), rc, UP); return; }
+  if (p.roof === 'spire') {
+    const top = Pt(0, 0, e + (p.lm?.spire || 10));
+    A.tri('roof', Pt(-hw, -hd, e), top, Pt(hw, -hd, e), rc, out(0, -1)); A.tri('roof', Pt(hw, -hd, e), top, Pt(hw, hd, e), rc, out(1, 0));
+    A.tri('roof', Pt(hw, hd, e), top, Pt(-hw, hd, e), rc, out(0, 1)); A.tri('roof', Pt(-hw, hd, e), top, Pt(-hw, -hd, e), rc, out(-1, 0));
+    return;
+  }
+  if (p.roof === 'gable' || p.roof === 'gableFront') {
+    const along = p.roof === 'gable', La = along ? hw : hd, Sb = along ? hd : hw, h = Math.min(Sb * tan, 9);
+    const Q = (a, b, y) => along ? Pt(a, b, y) : Pt(b, a, y), O = (a, b) => along ? out(a, b) : out(b, a, 0.6);
+    A.quad('roof', Q(-La, -Sb, e), Q(-La, 0, e + h), Q(La, 0, e + h), Q(La, -Sb, e), rc, O(0, -1));
+    A.quad('roof', Q(-La, Sb, e), Q(-La, 0, e + h), Q(La, 0, e + h), Q(La, Sb, e), rc, O(0, 1));
+    const flat = o => [o[0], 0, o[2]];                                            // gable ends are vertical walls
+    A.tri(p.wall, Q(-La, Sb, e), Q(-La, 0, e + h), Q(-La, -Sb, e), col, flat(O(-1, 0)));
+    A.tri(p.wall, Q(La, -Sb, e), Q(La, 0, e + h), Q(La, Sb, e), col, flat(O(1, 0)));
+    return;
+  }
+  // hip: ridge along the longer side
+  const longU = hw >= hd, La = longU ? hw : hd, Sb = longU ? hd : hw, h = Math.min(Sb * tan, 8), r = La - Sb;
+  const Q = (a, b, y) => longU ? Pt(a, b, y) : Pt(b, a, y), O = (a, b) => longU ? out(a, b) : out(b, a);
+  A.quad('roof', Q(-La, -Sb, e), Q(-r, 0, e + h), Q(r, 0, e + h), Q(La, -Sb, e), rc, O(0, -1));
+  A.quad('roof', Q(-La, Sb, e), Q(-r, 0, e + h), Q(r, 0, e + h), Q(La, Sb, e), rc, O(0, 1));
+  A.tri('roof', Q(-La, Sb, e), Q(-r, 0, e + h), Q(-La, -Sb, e), rc, O(-1, 0));
+  A.tri('roof', Q(La, -Sb, e), Q(r, 0, e + h), Q(La, Sb, e), rc, O(1, 0));
+}
+// prism of n sides; faces are centred on angles 0, 2pi/n ... (so a face looks straight down each axis)
+function cyl(A, mat, x, z, r, y0, y1, n, col) {
+  for (let k = 0; k < n; k++) {
+    const a0 = 2 * Math.PI * (k - 0.5) / n, a1 = 2 * Math.PI * (k + 0.5) / n, am = (a0 + a1) / 2;
+    A.quad(mat, [x + r * Math.cos(a0), y0, z + r * Math.sin(a0)], [x + r * Math.cos(a0), y1, z + r * Math.sin(a0)], [x + r * Math.cos(a1), y1, z + r * Math.sin(a1)], [x + r * Math.cos(a1), y0, z + r * Math.sin(a1)], col, [Math.cos(am), 0, Math.sin(am)]);
+  }
+}
+function cone(A, mat, x, z, r, y0, y1, n, col, rTop = 0, cap = false) {
+  const dy = Math.abs(y1 - y0) < 0.01 ? 0.01 * (Math.sign(y1 - y0) || 1) : y1 - y0;    // a downward cone (corbel) faces down
+  for (let k = 0; k < n; k++) {
+    const a0 = 2 * Math.PI * (k - 0.5) / n, a1 = 2 * Math.PI * (k + 0.5) / n, am = (a0 + a1) / 2, face = [Math.cos(am), (r - rTop) / dy, Math.sin(am)];
+    const b0 = [x + r * Math.cos(a0), y0, z + r * Math.sin(a0)], b1 = [x + r * Math.cos(a1), y0, z + r * Math.sin(a1)];
+    const t0 = [x + rTop * Math.cos(a0), y1, z + rTop * Math.sin(a0)], t1 = [x + rTop * Math.cos(a1), y1, z + rTop * Math.sin(a1)];
+    if (rTop > 0) A.quad(mat, b0, t0, t1, b1, col, face); else A.tri(mat, b0, t0, b1, col, face);
+    if (cap && rTop > 0) A.tri(mat, [x, y1, z], t0, t1, col, [0, Math.sign(dy), 0]);
+  }
+}
+// water gates (the town wall's arches over the canal); every other building comes from the house kit (kit.mjs)
+function buildWaterGates(A, cols, plots) {
+  const { yBed, water } = CANAL;
+  for (const p of plots) {
+    const lm = p.lm; if (!lm?.waterArch) continue;
+    const col = hexRGB(p.col), rc = hexRGB(p.roofCol), [x0, , x1] = lm.box;
+    for (const s of [-1, 1]) {                      // solid down to the bed beside the canal, a span over the water
+      const za = s < 0 ? -21 : water, zb = s < 0 ? -water : 21;
+      abox(A, p.wall, x0, za, x1, zb, yBed, p.eaves, col, 'nsew');
+      colABox(cols, x0, za, x1, zb, yBed, p.eaves, 'water gate');
+      abox(A, p.wall, x0, s < 0 ? -21 : 15, x1, s < 0 ? -15 : 21, p.eaves, lm.towers, col, 'nsew');
+      roofOf(A, { cx: (x0 + x1) / 2, cz: s * 18, ux: 1, uz: 0, hw: (x1 - x0) / 2, hd: 3, eaves: lm.towers, roof: 'hip', pitch: 52, wall: p.wall }, rc, col);
+    }
+    abox(A, p.wall, x0, -water, x1, water, -0.4, p.eaves, col, 'bew');
+    colABox(cols, x0, -water, x1, water, -0.4, p.eaves, 'water gate arch');
+    A.quad('roof', [x0, p.eaves, -15], [x0, p.eaves, 15], [x1, p.eaves, 15], [x1, p.eaves, -15], rc, UP);
+  }
+}
+
+// ---------------------------------------------------------------- pavements (12 cm kerb in front of the fronts)
+function buildPavements(A, cols, plots) {
+  for (const p of plots) {
+    if (!(p.pave > 0) || !p.front) continue;
+    const [fx, fz] = p.front, [ox, oz] = p.out, cx = fx + ox * p.pave / 2, cz = fz + oz * p.pave / 2;
+    obox(A, 'flags', cx, cz, p.ux, p.uz, p.hw, p.pave / 2, -0.3, 0.12, WHITE, 'tnsew');
+    colBox(cols, cx, cz, p.ux, p.uz, p.hw, p.pave / 2, -0.3, 0.12, 'pavement');
+  }
+}
+
+// ---------------------------------------------------------------- town walls (the edge of step 1)
+function buildWalls(A, cols, plots) {
+  const t = TOWN.wallT, xi = TOWN.wallIn, zn = TOWN.wallInN, zs = TOWN.wallInS, H = 6;
+  // north: rises with the Belvedere terrace (1.1 m parapet); joints between equal segments are not drawn
+  const topAt = x => Math.max(H, Math.max(P.terrainY(x, -zn + 0.2), P.terrainY(Math.min(x + 2, xi + t), -zn + 0.2)) + 1.1);
+  for (let x = -xi - t; x < xi + t - 1e-6; x += 2) {
+    const x1 = Math.min(x + 2, xi + t), top = topAt(x), first = x <= -xi - t + 1e-6, last = x1 >= xi + t - 1e-6;
+    const built = [x + 0.05, (x + x1) / 2, x1 - 0.05].every(s => plots.some(p => P.inObb(p, s, -zn + 0.3)));         // a house built against the wall hides its inner face
+    const f = 't' + (built ? '' : 'n') + 's' + (first || topAt(x - 2) < top ? 'w' : '') + (last || topAt(x1) < top ? 'e' : '');
+    abox(A, 'stone', x, -zn - t, x1, -zn, -0.3, top, WHITE, f);
+    colABox(cols, x, -zn - t, x1, -zn, -0.3, top, 'wall');
+  }
+  abox(A, 'stone', -xi - t, zs, xi + t, zs + t, -0.3, H, WHITE, 'tnsew'); colABox(cols, -xi - t, zs, xi + t, zs + t, -0.3, H, 'wall');
+  for (const s of [-1, 1]) {
+    const x0 = s < 0 ? -xi - t : xi, x1 = s < 0 ? -xi : xi + t;
+    for (const [z0, z1] of [[-zn, -CANAL.water], [CANAL.water, zs]]) { abox(A, 'stone', x0, z0, x1, z1, CANAL.yBed, H, WHITE, 'tnsew'); colABox(cols, x0, z0, x1, z1, CANAL.yBed, H, 'wall'); }
+    abox(A, 'stone', x0, -CANAL.water, x1, CANAL.water, -0.4, H, WHITE, 'tbew');      // over the canal
+  }
+}
+
+// ---------------------------------------------------------------- small features and the doors
+function buildFeatures(A, cols, doors, plots) {
+  for (const f of FEATURES) {
+    if (f.kind === 'well') {
+      cyl(A, 'stone', f.x, f.z, f.r, -0.1, f.h, 10, WHITE);
+      const ri = f.r - 0.22;
+      for (let k = 0; k < 10; k++) {
+        const a0 = 2 * Math.PI * (k - 0.5) / 10, a1 = 2 * Math.PI * (k + 0.5) / 10, am = (a0 + a1) / 2;
+        A.quad('stone', [f.x + ri * Math.cos(a0), f.h, f.z + ri * Math.sin(a0)], [f.x + f.r * Math.cos(a0), f.h, f.z + f.r * Math.sin(a0)], [f.x + f.r * Math.cos(a1), f.h, f.z + f.r * Math.sin(a1)], [f.x + ri * Math.cos(a1), f.h, f.z + ri * Math.sin(a1)], WHITE, UP);
+        A.quad('stone', [f.x + ri * Math.cos(a0), f.h - 0.4, f.z + ri * Math.sin(a0)], [f.x + ri * Math.cos(a0), f.h, f.z + ri * Math.sin(a0)], [f.x + ri * Math.cos(a1), f.h, f.z + ri * Math.sin(a1)], [f.x + ri * Math.cos(a1), f.h - 0.4, f.z + ri * Math.sin(a1)], WHITE, [-Math.cos(am), 0, -Math.sin(am)]);
+        A.tri('water', [f.x, f.h - 0.4, f.z], [f.x + ri * Math.cos(a0), f.h - 0.4, f.z + ri * Math.sin(a0)], [f.x + ri * Math.cos(a1), f.h - 0.4, f.z + ri * Math.sin(a1)], WHITE, UP);
+      }
+      cols.push({ t: 'cyl', c: [f.x, f.h / 2, f.z], r: f.r, hh: f.h / 2, tag: 'well' });
+    } else if (f.kind === 'fountain') {
+      abox(A, 'stone', f.x - f.d / 2, f.z - f.w / 2, f.x + f.d / 2, f.z + f.w / 2, 0, f.h, WHITE, 'tnsew');
+      abox(A, 'stone', f.x - f.d / 2, f.z - 0.5, f.x - f.d / 2 + 0.3, f.z + 0.5, f.h, 2.2, WHITE, 'tnse');
+      colABox(cols, f.x - f.d / 2, f.z - f.w / 2, f.x + f.d / 2, f.z + f.w / 2, 0, f.h, 'fountain');
+    } else if (f.kind === 'railing') {
+      if (!f.gap) { railing(A, cols, f.a[0], f.a[1], f.b[0], f.b[1], 0, 0, f.h); continue; }
+      railing(A, cols, f.a[0], f.a[1], f.gap[0], f.a[1], 0, 0, f.h);
+      railing(A, cols, f.gap[1], f.a[1], f.b[0], f.b[1], 0, 0, f.h);
+    }
+  }
+  // doors the house kit does not build (the wharf doors, the villa tower): timber slabs proud of the wall
+  for (const d of doors) {
+    const [x, z] = d.p, [nx, nz] = d.n, wharf = d.level === 'wharf';
+    const host = plots.find(p => P.inObb(p, x - nx * 0.2, z - nz * 0.2));
+    if (host?.church) continue;                      // the church's doors are part of its portals (church.mjs)
+    const y0 = wharf ? CANAL.yWharf : (host?.pave > 0 ? 0.12 : 0), y1 = y0 + (wharf ? 2.1 : 2.4);
+    obox(A, 'door', x + nx * 0.04, z + nz * 0.04, -nz, nx, 0.6, 0.06, y0, y1, WHITE, 'tnsew');
+  }
+}
+
+// ---------------------------------------------------------------- outside the walls: fields, the canal going on, hazy hills
+function buildFar(A) {
+  const R = 1500, x1 = TOWN.x1, z1 = TOWN.z1, z0 = TOWN.z0, { water, yWater, yWaterLow, yBed } = CANAL;
+  A.quad('far', [-R, -0.02, -R], [-R, -0.02, z0], [R, -0.02, z0], [R, -0.02, -R], WHITE, UP, 'far');
+  A.quad('far', [-R, -0.02, z1], [-R, -0.02, R], [R, -0.02, R], [R, -0.02, z1], WHITE, UP, 'far');
+  for (const s of [-1, 1]) {
+    const xa = s < 0 ? -R : x1, xb = s < 0 ? -x1 : R, y = s < 0 ? yWater : yWaterLow, xo = TOWN.wallIn + TOWN.wallT;
+    const qa = s < 0 ? -R : xo, qb = s < 0 ? -xo : R;          // quays and banks start at the wall's outer face
+    A.quad('far', [qa, -0.02, z0], [qa, -0.02, -water], [qb, -0.02, -water], [qb, -0.02, z0], WHITE, UP, 'far');
+    A.quad('far', [qa, -0.02, water], [qa, -0.02, z1], [qb, -0.02, z1], [qb, -0.02, water], WHITE, UP, 'far');
+    A.quad('water', [xa, y, -water], [xa, y, water], [xb, y, water], [xb, y, -water], WHITE, UP, 'far');
+    A.quad('bed', [xa, yBed, -water], [xa, yBed, water], [xb, yBed, water], [xb, yBed, -water], WHITE, UP, 'far');
+    for (const t of [-1, 1]) A.quad('quay', [qa, yBed, t * water], [qa, 0, t * water], [qb, 0, t * water], [qb, yBed, t * water], WHITE, [0, 0, -t], 'far');
+  }
+  // the valley: a polar grid of baked terrain (plan.mjs VALLEY / valleyY), coloured by what grows there and faded
+  // toward the fog colour with distance (the material ignores scene fog, so far ridges stay faintly visible)
+  const V = P.VALLEY, NA = 180, radii = []; for (let r = V.r0; r < V.r1 * 1.001; r *= 1.075) radii.push(Math.min(r, V.r1));
+  const fogC = hexRGB(V.fog), C = h => hexRGB(h);
+  const colAt = (x, z, y, slope) => {
+    const L = V.lake; if (Math.hypot((x - L.x) / L.rx, (z - L.z) / L.rz) < 1) return C('#6f8086');
+    const n = vnoise2(x, z);
+    if (z < 0 && y > 470) return C(n > 0 ? '#9c9672' : '#8d8a6a');                   // chaumes
+    if (y > (z < 0 ? 240 : 150) || slope > 0.55) return C(n > 0.3 ? '#3d5240' : n > -0.3 ? '#34493a' : '#4a5a3a');   // forest
+    if (z < 0 && y > 25) return C((Math.floor(x / 60) + Math.floor(z / 45)) % 2 ? '#8a8248' : '#7a7a42');       // vineyards in October
+    return C(n > 0.4 ? '#7d7f4c' : n > -0.2 ? '#66784a' : '#8a7e52');                                         // fields and meadows
+  };
+  const pts = radii.map(r => Array.from({ length: NA }, (_, k) => { const a = 2 * Math.PI * k / NA, x = r * Math.cos(a), z = r * Math.sin(a); return [x, P.valleyY(x, z), z]; }));
+  for (let j = 0; j + 1 < radii.length; j++) for (let k = 0; k < NA; k++) {
+    const a = pts[j][k], b = pts[j][(k + 1) % NA], c = pts[j + 1][(k + 1) % NA], d = pts[j + 1][k];
+    const cx = (a[0] + c[0]) / 2, cz = (a[2] + c[2]) / 2;
+    if (Math.hypot(cx, cz) < 1500 && Math.abs(cz) < 16) continue;               // the canal and its quays run on out of town
+    const cy = (a[1] + b[1] + c[1] + d[1]) / 4, slope = Math.abs(c[1] - a[1]) / Math.hypot(c[0] - a[0], c[2] - a[2]);
+    const dist = Math.hypot(cx, cz), haze = Math.min(0.86, 0.3 + 0.56 * (1 - Math.exp(-(dist - V.r0) / 1400)));
+    const base = colAt(cx, cz, cy, slope), col = base.map((v, i) => v * (1 - haze) + fogC[i] * haze);
+    A.quad('hills', a, b, c, d, col, UP, 'far');
+  }
+  // the Chateau du Haut-Val on its hill: keep, curtain wall, a round tower
+  const ch = V.chateau, gy = P.valleyY(ch.x, ch.z), hz = 0.55, cc = C('#c9bfa8').map((v, i) => v * (1 - hz) + fogC[i] * hz), rc = C('#4a5560').map((v, i) => v * (1 - hz) + fogC[i] * hz);
+  abox(A, 'hills', ch.x - 18, ch.z - 12, ch.x + 18, ch.z + 12, gy - 2, gy + 9, cc, 'tnsew');
+  abox(A, 'hills', ch.x - 7, ch.z - 7, ch.x + 7, ch.z + 7, gy - 2, gy + 26, cc, 'nsew');
+  roofOf(A, { cx: ch.x, cz: ch.z, ux: 1, uz: 0, hw: 7, hd: 7, eaves: gy + 26, roof: 'hip', pitch: 55, wall: 'hills' }, rc, cc);
+  cyl(A, 'hills', ch.x + 18, ch.z + 12, 4, gy - 2, gy + 20, 10, cc);
+  cone(A, 'hills', ch.x + 18, ch.z + 12, 4.4, gy + 20, gy + 29, 10, rc);
+}
+const vnoise2 = (x, z) => Math.sin(x * 0.013 + z * 0.007) * Math.cos(z * 0.011 - x * 0.005);
+
+// ---------------------------------------------------------------- everything
+export function buildTown(THREE) {
+  const A = new Acc(), cols = [], plots = P.plots(), doors = P.doors();
+  buildGround(A, plots);
+  buildPark(A, cols);
+  buildCanal(A, cols);
+  buildBridges(A, cols, THREE);
+  buildStairs(A, cols);
+  buildWaterGates(A, cols, plots);
+  const shops = new Map(), chimneys = [], placed = buildHouses(A, cols, plots, doors, { hexRGB, colBox, obox, abox, cyl, cone, shops, chimneys });
+  for (const K of CELLARS) {                                    // a cellar: the room's frame as the house kit would give it, a plank door
+    const n = K.door.n, r = [-n[1], n[0]], o = K.door.p, yW = CANAL.yWharf, [dw, dh] = K.c.door;
+    const F = { o, r, n, hw: K.hw, W: (s, y, d) => [o[0] + r[0] * s + n[0] * d, y, o[1] + r[1] * s + n[1] * d], out: [n[0], 0, n[1]], inn: [-n[0], 0, -n[1]], R: [r[0], 0, r[1]], L: [-r[0], 0, -r[1]] };
+    const p = { id: K.I.plot, cx: K.cx, cz: K.cz, ux: K.ux, uz: K.uz, hw: K.pw, hd: K.pd };
+    shops.set(K.I.plot, { p, F, h: { s0: -dw / 2, s1: dw / 2, y0: yW, y1: yW + dh }, house: true, plank: true, rd: K.c.front - 0.06, ds0: -dw / 2, ds1: dw / 2, yD: yW, yT: yW + dh,
+      fcol: hexRGB('#5a4632'), frameCol: hexRGB('#5a4632'), spans: [], wins: [], y0: yW - 0.3, e: 0, floor: yW, ceil: yW + 2.6 });
+    placed.add(K.door.id);
+  }
+  const CD = buildChurch(A, cols, THREE, { colBox, hollow: true });
+  const interiors = P.INTERIORS.map(I => buildInterior(A, cols, I, shops.get(I.plot), { hexRGB, colBox })).filter(Boolean);
+  interiors.push(buildNave(A, cols, THREE, CD, { hexRGB, colBox }));                // the church's inside (step 9p)
+  buildPavements(A, cols, plots);
+  buildWalls(A, cols, plots);
+  buildFeatures(A, cols, doors.filter(d => !placed.has(d.id)), plots);
+  buildFar(A);
+  // the ground the streets stand on (the hill, the canal and the lock have their own)
+  const { wharf, water } = CANAL, lx = CANAL.wharfX[1];
+  for (const s of [-1, 1]) {
+    const holes = CELLARS.filter(K => Math.sign(K.door.p[1]) === s).map(K => [K.cx - K.pw, K.cz - K.pd, K.cx + K.pw, K.cz + K.pd]);
+    for (const [a, b, c, d] of subRects([TOWN.x0 - 40, s < 0 ? TOWN.z0 - 40 : wharf, TOWN.x1 + 40, s < 0 ? -wharf : TOWN.z1 + 40], holes)) colABox(cols, a, b, c, d, -1, 0, 'ground');
+    colABox(cols, lx, s < 0 ? -wharf : water, TOWN.x1 + 40, s < 0 ? -water : wharf, -1, 0, 'ground by the lock');
+  }
+  for (const t of P.TREES) cols.push({ t: 'box', c: [t.p[0], P.terrainY(t.p[0], t.p[1]) + 1.5, t.p[1]], h: [0.2, 1.5, 0.2], yaw: 0, tag: 'tree' });
+  for (const b of P.BENCHES) cols.push({ t: 'box', c: [b.p[0], 0.25, b.p[1]], h: [0.9, 0.25, 0.3], yaw: 0, tag: 'bench' });
+  for (const b of P.BOLLARDS) cols.push({ t: 'box', c: [b.p[0], b.y + 0.23, b.p[1]], h: [0.17, 0.23, 0.17], yaw: 0, tag: 'bollard' });
+  for (const b of P.BINS) cols.push({ t: 'box', c: [b.p[0], 0.45, b.p[1]], h: [0.2, 0.45, 0.2], yaw: 0, tag: 'bin' });
+  for (const b of P.BIKE_STANDS) cols.push({ t: 'box', c: [b.p[0], 0.4, b.p[1]], h: b.along === 'z' ? [0.03, 0.4, 0.4] : [0.4, 0.4, 0.03], yaw: 0, tag: 'bike stand' });
+  for (const e of P.PROPS) { const h = P.PROP_BOX[e.m]; if (!h || e.wall) continue;
+    cols.push({ t: 'box', c: [e.p[0], (e.y ?? P.terrainY(e.p[0], e.p[1])) + (e.dy || 0) + h[1], e.p[1]], h, yaw: e.yaw || 0, tag: e.m }); }
+  for (const l of P.LAMPS) cols.push({ t: 'box', c: [l.p[0], P.terrainY(l.p[0], l.p[1]) + 1.5, l.p[1]], h: [0.09, 1.5, 0.09], yaw: 0, tag: 'lamp' });
+  return { parts: A.parts, tris: A.tris, colliders: cols, plots, doors, interiors, chimneys };
+}

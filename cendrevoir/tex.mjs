@@ -1,0 +1,379 @@
+// Cendrevoir pixel textures: drawn once per load on small canvases, pixel by pixel, 32 texels per metre
+// (TILE in build.mjs gives metres per repeat). Hand-pixel shading: every stone, brick, slab and slate has a
+// light top-left edge and a dark bottom-right edge, a few speckles, and its own tone. Wall and roof
+// textures are near-neutral so the per-building colour (vertex colour) tints them.
+// Palette from the chat: desaturated slate blues and greys, warm ambers, brick reds.
+import { TILE } from './build.mjs';
+import { LEAF, BARK } from './photo.mjs';
+import { SIGNS } from './plan.mjs';
+import { PROP_ATLAS, propAtlasRGBA } from './props.mjs';
+
+const PX = 32;
+function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+const hex = h => { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
+const mul = (c, k) => c.map(v => Math.max(0, Math.min(255, Math.round(v * k))));
+
+class Px {
+  constructor(w, h) { this.w = w; this.h = h; this.d = new Uint8ClampedArray(w * h * 4); }
+  set(x, y, c, a = 255) { x = ((x % this.w) + this.w) % this.w; y = ((y % this.h) + this.h) % this.h; const k = (y * this.w + x) * 4; this.d[k] = c[0]; this.d[k + 1] = c[1]; this.d[k + 2] = c[2]; this.d[k + 3] = a; }
+  fill(c) { for (let y = 0; y < this.h; y++) for (let x = 0; x < this.w; x++) this.set(x, y, c); }
+  // a shaded block: light top / left, dark bottom / right, speckles; wraps across the tile edges
+  block(x0, y0, w, h, c, r, speck = 0.06) {
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let k = 1;
+      if (y === 0 || x === 0) k = 1.13; if (y === h - 1 || x === w - 1) k = 0.8;
+      if (r() < speck) k *= r() < 0.5 ? 0.88 : 1.1;
+      this.set(x0 + x, y0 + y, mul(c, k));
+    }
+  }
+}
+const pick = (r, list) => list[Math.floor(r() * list.length)];
+
+const GEN = {
+  setts(p, r) {           // granite setts ~10 x 16 cm in rows, offset
+    p.fill(hex('#4a4e53'));
+    const tones = ['#6f747a', '#7a7f85', '#85898d', '#676c72', '#74797c'].map(hex);
+    for (let y = 0; y < p.h; y += 4) { let x = Math.floor(r() * 6); while (x < p.w + 6) { const w = 4 + Math.floor(r() * 3); p.block(x, y, w - 1, 3, mul(pick(r, tones), 0.92 + r() * 0.16), r); x += w; } }
+  },
+  wharf(p, r) {           // wharf setts: darker, damp
+    p.fill(hex('#33373b'));
+    const tones = ['#4a4f54', '#53585d', '#454a4f', '#585c5f'].map(hex);
+    for (let y = 0; y < p.h; y += 4) { let x = Math.floor(r() * 6); while (x < p.w + 6) { const w = 4 + Math.floor(r() * 3); p.block(x, y, w - 1, 3, mul(pick(r, tones), 0.9 + r() * 0.15), r); x += w; } }
+  },
+  flags(p, r) {           // 50 cm stone flags with offset rows
+    p.fill(hex('#5c5a55'));
+    const tones = ['#8d8a83', '#97938b', '#86837c', '#9c988f'].map(hex);
+    for (let y = 0; y < p.h; y += 16) for (let x = (y / 16) % 2 ? 8 : 0; x < p.w + 16; x += 16) p.block(x, y, 15, 15, mul(pick(r, tones), 0.94 + r() * 0.1), r, 0.08);
+  },
+  grass(p, r) {
+    const tones = ['#55663f', '#5f7046', '#4b5a37', '#66784a', '#59693f'].map(hex);
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, pick(r, tones));
+    for (let k = 0; k < p.w * p.h / 18; k++) { const x = Math.floor(r() * p.w), y = Math.floor(r() * p.h); p.set(x, y, hex('#768a52')); p.set(x, y - 1, hex('#6c7f4b')); }
+    for (let k = 0; k < p.w * p.h / 400; k++) p.set(Math.floor(r() * p.w), Math.floor(r() * p.h), pick(r, ['#c9b56a', '#b9a3c4', '#d8d2c0'].map(hex)));
+  },
+  brick(p, r) {           // 25 x 9 cm bricks, running bond, lime mortar
+    p.fill(hex('#b8ab98'));
+    const tones = ['#8c4a3c', '#9a5444', '#7e4236', '#a35d4a', '#8a5040'].map(hex);
+    for (let y = 0, row = 0; y < p.h; y += 3, row++) for (let x = row % 2 ? 4 : 0; x < p.w + 8; x += 8) p.block(x, y, 7, 2, mul(r() < 0.07 ? hex('#5e3229') : pick(r, tones), 0.92 + r() * 0.14), r, 0.1);
+  },
+  quay(p, r) {            // quay brick: darker, damp, a little green
+    p.fill(hex('#7b7266'));
+    const tones = ['#6e3d33', '#7a4639', '#64382f', '#5d4237'].map(hex);
+    for (let y = 0, row = 0; y < p.h; y += 3, row++) for (let x = row % 2 ? 4 : 0; x < p.w + 8; x += 8) p.block(x, y, 7, 2, mul(r() < 0.12 ? hex('#4d5a3a') : pick(r, tones), 0.85 + r() * 0.2), r, 0.12);
+  },
+  stone(p, r) {           // ashlar, neutral (tinted per building)
+    p.fill(hex('#a9a49a'));
+    for (let y = 0; y < p.h; y += 10) { let x = Math.floor(r() * 10); while (x < p.w + 18) { const w = 10 + Math.floor(r() * 9); const g = 205 + Math.floor(r() * 35); p.block(x, y, w - 1, 9, [g, g - 3, g - 8], r, 0.05); x += w; } }
+  },
+  plaster(p, r) {         // lime render: soft blotches and speckle
+    const base = 222;
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const b = Math.sin(x * 0.37 + Math.sin(y * 0.21) * 2) * 4 + Math.sin(y * 0.29 + x * 0.11) * 4, g = base + b + (r() - 0.5) * 10;
+      p.set(x, y, [g, g - 2, g - 6]);
+    }
+  },
+  roof(p, r) {            // slates: 20 cm courses, staggered, neutral (tinted per roof)
+    p.fill(hex('#5a5a5a'));
+    for (let y = 0, row = 0; y < p.h; y += 6, row++) for (let x = row % 2 ? 4 : 0; x < p.w + 9; x += 8 + (r() < 0.3 ? 1 : 0)) {
+      const g = 175 + Math.floor(r() * 50);
+      for (let yy = 0; yy < 6; yy++) for (let xx = 0; xx < 8; xx++) { const k = yy === 5 ? 0.55 : yy === 0 ? 1.12 : xx === 7 ? 0.8 : 1; p.set(x + xx, y + yy, mul([g, g, g + 4], k * (0.97 + r() * 0.06))); }
+    }
+  },
+  door(p, r) {            // painted timber planks, deep green-blue
+    const c = hex('#2f4a4f');
+    for (let x = 0; x < p.w; x++) for (let y = 0; y < p.h; y++) p.set(x, y, mul(c, (x % 5 === 0 ? 0.6 : 1) * (0.92 + r() * 0.12)));
+  },
+  wood(p, r) {
+    const c = hex('#4a3527');
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, mul(c, (y % 6 === 0 ? 0.6 : 1) * (0.88 + r() * 0.2)));
+  },
+  metal(p, r) { const c = hex('#2b2e31'); for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, mul(c, 0.9 + r() * 0.2)); },
+  bed(p, r) { const t = ['#2c2a22', '#33302a', '#26241d'].map(hex); for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, pick(r, t)); },
+  water(p, r) {           // dark canal water with pixel ripples (scrolled by the game)
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const w = Math.sin(x * 0.4 + Math.sin(y * 0.15) * 3) * 0.5 + 0.5, c = w > 0.86 ? hex('#5f7c80') : w > 0.6 ? hex('#2f4b51') : hex('#24393f');
+      p.set(x, y, mul(c, 0.94 + r() * 0.1));
+    }
+  },
+  far(p, r) {             // fields beyond the walls (8 m tile, 8 px per metre)
+    const t = ['#58683f', '#61704a', '#6d6f45', '#525f3c'].map(hex);
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, pick(r, t));
+  },
+  hills(p, r) { const t = ['#5f6b62', '#66726a', '#59655d'].map(hex); for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, pick(r, t)); },
+  bark(p, r) { const c = hex('#4b4239'); for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, mul(c, (x % 3 === 0 ? 0.75 : 1) * (0.85 + r() * 0.3))); },
+  leaf(p, r) {            // plane trees in early October: green turning amber
+    const t = ['#6b7a3c', '#7d8040', '#8f7a35', '#a07a2e', '#5e6e36'].map(hex);
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, mul(pick(r, t), 0.85 + r() * 0.3));
+  },
+  sandstone(p, r) {      // Alsace church ashlar: yellow Rouffach sandstone with pink Vosges blocks mixed in; courses 0.31-0.5 m
+    p.fill(hex('#8c7860'));
+    const tones = ['#cdb08a', '#c4a57e', '#d6bb94', '#bd9f78', '#c9a985', '#cdb08a', '#c4a57e', '#b98a7c', '#ad7d70', '#c2927f'].map(hex);
+    for (let y = 0, row = 0; y < p.h; row++) {
+      const hgt = [13, 10, 16, 13, 10, 13, 16, 10, 13, 14][row % 10];   // ten courses = 128 px = one 4 m tile
+      let x = Math.floor(r() * 30);
+      const x0 = x;
+      while (x < x0 + p.w) { const w = Math.min(20 + Math.floor(r() * 25), x0 + p.w - x); p.block(x, y, w - 1, hgt - 1, mul(pick(r, tones), 0.9 + r() * 0.18), r, 0.07); x += w; }
+      y += hgt;
+    }
+    for (let k = 0; k < p.w * p.h / 60; k++) { const x = Math.floor(r() * p.w), y = Math.floor(r() * p.h); p.set(x, y, mul(hex('#a08a6c'), 0.8 + r() * 0.3)); }
+  },
+  glaze(p, r) {          // glazed beaver-tail tiles (6 x 5 px each), Thann pattern: a green lozenge lattice on a red-brown field
+    const field = ['#7d4a36', '#8a5038', '#74432f', '#93583d'].map(hex), green = ['#5f8648', '#4f7240', '#6f9554'].map(hex), dark = hex('#34420f'), light = hex('#a6c282');
+    const tw = 6, th = 5, nx = p.w / tw, ny = p.h / th;            // 20 tiles x 24 courses = one 3.75 m tile, two lozenges each way
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const u = (i + (j % 2) * 0.5) / (nx / 2), v = j / (ny / 2);
+      const du = Math.abs((u % 1) - 0.5), dv = Math.abs((v % 1) - 0.5), d = du + dv;
+      let c = pick(r, field);
+      if (Math.abs(d - 0.5) < 0.075) c = pick(r, green); else if (Math.abs(d - 0.5) < 0.13) c = dark; else if (d < 0.07) c = light;
+      const x0 = i * tw + (j % 2) * 3;
+      for (let yy = 0; yy < th; yy++) for (let xx = 0; xx < tw; xx++) {
+        const round = yy === th - 1 && (xx === 0 || xx === tw - 1);            // rounded tail
+        const k = round ? 0.45 : yy === th - 1 ? 0.62 : xx === tw - 1 ? 0.78 : yy === 0 ? 1.14 : 1;
+        p.set(x0 + xx, j * th + yy, mul(c, k * (0.88 + r() * 0.2)));
+      }
+    }
+  },
+  glass(p, r) {          // leaded stained glass seen from outside by day: dark, coloured quarries and borders
+    const tones = ['#1f2c44', '#2b2340', '#3a2430', '#24353a', '#3b3324', '#202838'].map(hex);
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const qx = (x + y) % 8, qy = (x - y + 64) % 8, lead = qx === 0 || qy === 0;
+      const cell = Math.floor((x + y) / 8) * 7 + Math.floor((x - y + 64) / 8) * 3;
+      p.set(x, y, lead ? hex('#101215') : mul(tones[cell % tones.length], 0.85 + r() * 0.35));
+    }
+    for (let y = 0; y < p.h; y += 16) for (let x = 0; x < p.w; x++) p.set(x, y, hex('#15171a'));   // saddle bars
+  },
+  openwork(p, r) {       // the pierced stone spire (Thann, Freiburg): stone ribs round quatrefoil holes in 0.5 m cells
+    const st = ['#cdb08a', '#c4a57e', '#bd9f78'].map(hex), n = 16;
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const cx = (x % n) - n / 2 + 0.5, cy = (y % n) - n / 2 + 0.5, rr = Math.hypot(cx, cy), a = Math.atan2(cy, cx);
+      const lobe = 4.4 + 1.6 * Math.abs(Math.cos(2 * a));                 // quatrefoil outline
+      const hole = rr < lobe && Math.abs(cx) < 6.5 && Math.abs(cy) < 6.5;
+      if (hole) p.set(x, y, [0, 0, 0], 0);
+      else { const edge = rr < lobe + 1.2 ? 0.78 : 1; p.set(x, y, mul(pick(r, st), edge * (0.9 + r() * 0.15))); }
+    }
+  },
+  louvre(p, r) {          // belfry louvres: slanted timber boards in shadow
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) { const t = y % 4; p.set(x, y, mul(hex('#3a2e26'), (t === 0 ? 1.25 : t === 3 ? 0.45 : 0.8) * (0.9 + r() * 0.15))); }
+  },
+  kit(p, r) {             // house-kit atlas, 256 px at 32 px per metre (cells: kit.mjs CELL); neutral where tinted per house
+    const cell = (x0, y0, w, h, f) => { for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const [c, a] = f(x, y); p.set(x0 + x, y0 + y, c, a ?? 255); } };
+    // window glass: dark panes holding a dim reflection of the misty sky, glints, a curtain shadow
+    const g = ['#27313a', '#2c3741', '#313c46', '#2a343e'].map(hex);
+    cell(0, 0, 64, 96, (x, y) => { const band = (x + y * 0.55) % 37; let c = pick(r, g); if (band < 5) c = mul(hex('#556572'), 0.9 + r() * 0.2); else if (band < 7) c = mul(c, 1.25); if (y < 10) c = mul(c, 1.12); return [c]; });
+    // door planks: 12.5 cm boards with dark joints and grain (tinted per house)
+    cell(64, 0, 64, 96, (x, y) => { const j = x % 4 === 0; return [mul(hex('#d4cec4'), j ? 0.62 : (0.92 + 0.08 * Math.sin(y * 0.7 + x * 3) + r() * 0.06))]; });
+    // smooth paint (frames, shopfronts, fascias)
+    cell(128, 0, 32, 96, () => [mul(hex('#e6e2d8'), 0.95 + r() * 0.06)]);
+    // shutter louvres: 3 px slats, lit edge, slat, shadow
+    cell(160, 0, 32, 96, (x, y) => { const t = y % 3; return [mul(hex('#dcd8cf'), (t === 0 ? 1.06 : t === 1 ? 0.92 : 0.7) * (0.96 + r() * 0.06))]; });
+    // wrought iron: bars every 12.5 cm, rails, a scroll between bars (alpha cut)
+    cell(192, 0, 64, 48, (x, y) => {
+      const rail = y < 2 || y >= 46 || y === 23 || y === 24, bar = x % 4 === 1, dx = (x % 8) - 4.5, dy = (y % 16) - 11.5, ring = Math.abs(Math.hypot(dx, dy) - 2.2) < 0.7 && y < 22;
+      return rail || bar || ring ? [mul(hex('#2b2e31'), 0.9 + r() * 0.2)] : [[0, 0, 0], 0];
+    });
+    // geraniums: red and pink heads over dark leaves
+    const leaf = ['#3d5a2a', '#4a6a30', '#567a38', '#34502a'].map(hex), red = ['#c8302a', '#d94a3a', '#a82222', '#e05a48'].map(hex);
+    cell(192, 48, 64, 32, (x, y) => { const h = (x * 7 + y * 13 + Math.floor(x / 3) * 5) % 11; return [y > 4 && h < 3 && r() < 0.8 ? (r() < 0.15 ? hex('#d86a8a') : pick(r, red)) : mul(pick(r, leaf), 0.85 + r() * 0.3)]; });
+    // terracotta
+    cell(192, 80, 64, 16, (x, y) => [mul(hex('#a65a3a'), (y % 8 === 0 ? 0.8 : 1) * (0.9 + r() * 0.15))]);
+    // whole windows: a 2 px frame, the leaves' meeting stile, 1 px glazing bars (white paint; tinted per house)
+    const FR = hex('#ecebe4'), glassAt = (x, y) => { const band = (x + y * 0.55) % 37; const c = pick(r, g); return band < 4 ? mul(hex('#556572'), 0.9 + r() * 0.2) : band < 6 ? mul(c, 1.25) : c; };
+    const frame = (x, y, w, h) => mul(FR, (y >= h - 2 || x >= w - 2 ? 0.78 : 1) * (0.95 + r() * 0.05));
+    const win = (x0, y0, w, h, cols, rows, sash = false) => cell(x0, y0, w, h, (x, y) => {
+      const mid = Math.floor(w / 2), inner = h - 4;
+      if (x < 2 || x >= w - 2 || y < 2 || y >= h - 2) return [frame(x, y, w, h)];
+      if (sash) {
+        if (Math.abs(y - h / 2) < 1.01) return [frame(x, y, w, h)];                                  // meeting rail
+        if (x === Math.round(w / 3) || x === Math.round(2 * w / 3)) return [mul(FR, 0.9)];
+        if (y === Math.round(h / 4) || y === Math.round(3 * h / 4)) return [mul(FR, 0.9)];
+        return [glassAt(x0 + x, y0 + y)];
+      }
+      if (cols === 2 && (x === mid || x === mid - 1)) return [frame(x, y, w, h)];                  // meeting stiles
+      for (let k = 1; k < rows; k++) if (y === Math.round(2 + inner * k / rows)) return [mul(FR, 0.9)];
+      return [glassAt(x0 + x, y0 + y)];
+    });
+    win(0, 96, 36, 64, 2, 3); win(36, 96, 38, 74, 2, 4); win(74, 96, 34, 66, 1, 1, true); win(148, 96, 26, 37, 2, 2);
+    // Cotswold leaded lights: diamond quarries in iron casements (either side of the stone mullion)
+    cell(108, 96, 40, 34, (x, y) => {
+      if (x < 2 || x >= 38 || y < 2 || y >= 32) return [mul(hex('#4a4a48'), 0.9 + r() * 0.1)];
+      if ((x + y) % 5 === 0 || (x - y + 40) % 5 === 0) return [hex('#2e2e2c')];
+      return [mul(glassAt(x, y), 1.15)];
+    });
+    // panelled door with a fanlight: stiles and rails, four raised panels (bevel lit top-left), neutral to tint
+    const D = hex('#d4cec4');
+    cell(174, 96, 36, 88, (x, y) => {
+      if (y < 16) { if (x < 2 || x >= 34 || y < 2 || x === 12 || x === 23) return [mul(FR, 0.95)]; return [glassAt(x, y)]; }
+      if (y < 18) return [mul(D, 0.7)];                                                                   // transom
+      const yy = y - 18, H2 = 70, pc = x < 18 ? 0 : 1, px = x - (pc ? 18 : 0), pr = yy < H2 * 0.42 ? 0 : 1, py = pr ? yy - H2 * 0.42 : yy, ph = pr ? H2 * 0.58 : H2 * 0.42;
+      const inPanel = px >= 4 && px < 15 && py >= 4 && py < ph - 4;
+      if (!inPanel) return [mul(D, (x % 18 === 17 || y === 87 ? 0.7 : 1) * (0.95 + r() * 0.05))];
+      const edge = px === 4 || py === 4 ? 1.15 : px === 14 || py >= ph - 5 ? 0.72 : 0.92;
+      return [mul(D, edge * (0.95 + r() * 0.05))];
+    });
+    // ledged and braced plank door (cottages)
+    cell(210, 96, 32, 68, (x, y) => {
+      const ledge = (y >= 12 && y < 16) || (y >= 50 && y < 54), brace = Math.abs((x - 2) - (54 - y) * (28 / 38)) < 2 && y >= 16 && y < 50;
+      return [mul(D, (ledge || brace ? 1.05 : x % 4 === 0 ? 0.62 : 0.9 + 0.08 * Math.sin(y * 0.7 + x * 3)) * (0.95 + r() * 0.05))];
+    });
+    // unused (night: lit panes later)
+    cell(0, 184, 256, 72, () => [hex('#808080')]);
+  },
+  needles(p, r) {          // a fir bough card (64 px = 2 m): a drooping triangle of needle sprays, alpha cut
+    const t = ['#23382a', '#2b4232', '#33493a', '#1d2f24', '#3a5240'].map(hex);
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, [0, 0, 0], 0);
+    for (let k = 0; k < 9; k++) {                       // branches from the centre line, sloping down, needles either side
+      const y0 = 4 + k * 6.5, L = 6 + k * 3.1;
+      for (const sd of [-1, 1]) for (let i = 0; i < L; i++) {
+        const x = 32 + sd * i, y = Math.round(y0 + i * 0.35);
+        for (let n = -2; n <= 2; n++) if (r() < 0.85 - Math.abs(n) * 0.18) p.set(x + (r() < 0.5 ? 0 : sd), y + n, mul(pick(r, t), 0.85 + r() * 0.35));
+      }
+    }
+    for (let y = 0; y < 64; y++) { p.set(31, y, hex('#3b2f25')); p.set(32, y, hex('#4b3c2e')); }
+  },
+  // ---- interiors (step 9)
+  ctile(p, r) {           // carreaux de ciment, 25 cm (8 px): four tiles make a rosette (grey ring, terracotta heart, cream field)
+    const cream = hex('#cfc4ab'), grey = hex('#7d858a'), terra = hex('#9a6450'), ink = hex('#4a4844');   // worn, muted
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const cx = (x % 16) - 7.5, cy = (y % 16) - 7.5, d = Math.hypot(cx, cy), m = Math.max(Math.abs(cx), Math.abs(cy));
+      let c = cream;
+      if (d < 2.6) c = terra; else if (d > 4.3 && d < 5.6) c = grey; else if (m > 6.6 && Math.min(Math.abs(cx), Math.abs(cy)) < 1.1) c = ink;
+      if (Math.abs(cx) + Math.abs(cy) > 10.2 && m > 6.2) c = grey;
+      const g = (x % 8 === 0 || y % 8 === 0) ? 0.86 : 1;                     // fine grout
+      p.set(x, y, mul(c, g * (0.93 + r() * 0.1)));
+    }
+  },
+  panel(p, r) {           // oak wainscot: two raised panels a metre (u), the whole dado height (v), stiles and rails, bevels lit from above
+    const oak = hex('#9c7650');
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const px = x % 16, frame = px < 2 || px > 13 || y < 4 || y > 28, edge = !frame && (px === 2 || px === 13 || y === 4 || y === 28);
+      let k = frame ? 1 : 0.9;
+      if (edge) k = (y === 28 || px === 2) ? 1.12 : 0.72;
+      if (frame && (px === 1 || y === 3)) k = 0.8;
+      p.set(x, y, mul(oak, k * (0.92 + 0.08 * Math.sin(x * 2.1 + y * 0.35) + r() * 0.06)));
+    }
+  },
+  zinc(p, r) {            // a zinc bar top and polished steel: soft grey with patina blotches and scratches
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const b = Math.sin(x * 0.21 + Math.sin(y * 0.17) * 2) * 6 + Math.sin(y * 0.13 - x * 0.07) * 5, g = 150 + b + (r() - 0.5) * 10;
+      p.set(x, y, [g, g + 2, g + 5]);
+    }
+    for (let i = 0; i < 30; i++) { let x = Math.floor(r() * p.w), y = Math.floor(r() * p.h); const dx = r() < 0.5 ? 1 : -1; for (let k = 0; k < 6; k++) { p.set(x, y, [182, 184, 188]); x += dx; if (r() < 0.4) y++; } }
+  },
+  menu(p, r) {            // the shops' chalk boards, a 4 x 4 atlas of 64 px boards (1 m): a 3x5 chalk font, name left, price right
+    const slate = hex('#25302b'), chalk = hex('#e8e6dc');
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, mul(slate, 0.9 + r() * 0.2 + (Math.sin(x * 0.3 + y * 0.11) > 0.8 ? 0.1 : 0)));
+    const F = { A: 0x2bed, B: 0x6bae, C: 0x3923, D: 0x6b6e, E: 0x79a7, F: 0x79a4, G: 0x396b, H: 0x5bed, I: 0x7497, J: 0x126a, K: 0x5bad, L: 0x4927, M: 0x5fed, N: 0x6b6d, O: 0x2b6a, P: 0x6ba4, Q: 0x2b73, R: 0x6bad, S: 0x388e, T: 0x7492, U: 0x5b6f, V: 0x5b6a, W: 0x5b7d, X: 0x5aad, Y: 0x5a92, Z: 0x72a7, 0: 0x7b6f, 1: 0x2c97, 2: 0x62a7, 3: 0x628e, 4: 0x5bc9, 5: 0x798e, 6: 0x39ef, 7: 0x7292, 8: 0x7bef, 9: 0x7bce, ',': 0x0014, '.': 0x0002, '-': 0x01c0 };
+    const put = (str, x0, y0, k = 1) => { let x = x0; for (const ch of str) { const g = F[ch]; if (g != null) for (let i = 0; i < 15; i++) if (g >> (14 - i) & 1) for (let a = 0; a < k; a++) for (let b = 0; b < k; b++) if (r() < 0.9) p.set(x + (i % 3) * k + a, y0 + Math.floor(i / 3) * k + b, mul(chalk, 0.85 + r() * 0.2)); x += 4 * k; } };
+    SIGNS.forEach((B, cell) => {
+      const ox = (cell % 4) * 64, oy = Math.floor(cell / 4) * 64;
+      const k = B.title.length * 8 <= 60 ? 2 : 1;
+      put(B.title, ox + Math.round((64 - B.title.length * 4 * k + k) / 2), oy + 3 + (k === 1 ? 2 : 0), k);
+      for (let x = 6; x < 58; x++) if (r() < 0.8) p.set(ox + x, oy + 15, mul(chalk, 0.75));
+      B.list.forEach(([n, pr], i) => { const y = oy + 19 + i * 5.6; put(n, ox + 3, Math.round(y)); put(pr, ox + 64 - 3 - pr.length * 4 + 1, Math.round(y)); });
+    });
+  },
+  terra(p, r) {           // tomettes: hexagonal terracotta floor tiles (about 16 cm), lime grout, a few darker and paler tiles
+    const tones = ['#a35d40', '#a96244', '#9c5a3e', '#ad6747', '#99573c'].map(hex), grout = hex('#86685a');
+    const cw = 5, chh = 4, seen = new Map();
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const row = Math.floor(y / chh), off = row % 2 ? cw / 2 : 0, col = Math.floor((x + off) / cw), lx = (x + off) % cw, ly = y % chh;
+      const key = row * 97 + col; if (!seen.has(key)) seen.set(key, pick(r, tones));
+      const edge = lx === 0 || ly === 0 || ((lx === 1 || lx === cw - 1) && (ly === 0 || ly === chh - 1));
+      p.set(x, y, edge ? mul(grout, 0.95 + r() * 0.1) : mul(seen.get(key), (ly === 1 ? 1.06 : 1) * (0.92 + r() * 0.12)));
+    }
+  },
+  tile(p, r) {            // glazed faience wall tiles, 12.5 cm squares (4 px), near-white (tinted per room), fine pale grout
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const lx = x % 4, ly = y % 4, g = lx === 3 || ly === 3;
+      p.set(x, y, g ? [224, 221, 214] : mul([248, 246, 241], (lx === 0 || ly === 0 ? 1.02 : 1) * (0.97 + r() * 0.03)));
+    }
+  },
+  mosaic(p, r) {          // brasserie floor: small white marble tesserae (2 px), grey joints, a small slate-grey lozenge every metre
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const j = x % 2 === 1 && y % 2 === 1, cx = (x % 32) - 15.5, cy = (y % 32) - 15.5, m = Math.abs(cx) + Math.abs(cy);
+      const base = m < 3 ? [72, 74, 78] : m < 4.2 ? [168, 160, 146] : [230, 226, 216];
+      p.set(x, y, mul(base, (j ? 0.9 : 1) * (0.95 + r() * 0.07)));
+    }
+  },
+  damier(p, r) {          // black and white marble squares, 33 cm (16 px), faint veins
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const dark = (Math.floor(x / 16) + Math.floor(y / 16)) % 2 === 1, v = Math.sin(x * 0.45 + y * 0.2 + Math.sin(y * 0.3) * 2) > 0.93;
+      const base = dark ? [44, 46, 48] : [226, 222, 212], k = (x % 16 === 0 || y % 16 === 0) ? 0.88 : 1;
+      p.set(x, y, mul(v ? (dark ? [80, 82, 84] : [196, 194, 188]) : base, k * (0.96 + r() * 0.06)));
+    }
+  },
+  boards(p, r) {          // oak floorboards 12.5 cm (4 px) wide, end joints staggered, waxed (neutral: tinted per room)
+    for (let x = 0; x < p.w; x++) {
+      const b = Math.floor(x / 4), cut = Math.floor((b * 13 % 7) / 7 * p.h), tone = 0.86 + ((b * 37) % 11) / 11 * 0.22;
+      for (let y = 0; y < p.h; y++) {
+        const edge = x % 4 === 3, joint = (y - cut + p.h) % p.h === 0 || (y - cut - 17 + 2 * p.h) % p.h === 0;
+        const grain = 0.94 + 0.06 * Math.sin(y * 0.9 + b * 2.1 + Math.sin(x * 1.7) * 0.8);
+        p.set(x, y, edge || joint ? [92, 70, 50] : mul([168, 132, 96], tone * grain * (0.95 + r() * 0.08)));
+      }
+    }
+  },
+  stain(p, r) {           // church glass seen from inside: leaded diamond quarries of pale grisaille, coloured lozenges, a ruby and blue border band
+    const lead = [34, 30, 28], pale = ['#d8dcc4', '#cfd6c0', '#e0dfc8', '#c8d2c4'].map(hex), col = ['#b8242c', '#2f4fa8', '#d8a43a', '#3c8a52', '#7a3c8c', '#9c2a26', '#28468e'].map(hex);
+    for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) {
+      const u = (x + y) / 8, v = (x - y + p.h) / 8, iu = Math.floor(u), iv = Math.floor(v), fu = u - iu, fv = v - iv;
+      const onLead = fu < 0.13 || fv < 0.13, band = y % 32 < 3 || y % 32 > 29;
+      const cell = (iu * 7 + iv * 13) % 11;
+      let c = cell === 0 || cell === 5 ? col[(iu * 3 + iv * 5) % col.length] : pale[(iu * 5 + iv * 3) % pale.length];
+      if (band) c = (x >> 2) % 2 ? col[0] : col[1];
+      const k = (onLead && !band) || y % 32 === 3 || y % 32 === 29 ? 0 : 0.9 + r() * 0.14;
+      p.set(x, y, k ? mul(c, k) : lead);
+    }
+  },
+  pine(p, r) { const t = ['#2f4a36', '#355240', '#28402f'].map(hex); for (let y = 0; y < p.h; y++) for (let x = 0; x < p.w; x++) p.set(x, y, mul(pick(r, t), 0.85 + r() * 0.3)); },
+};
+const SIZE = { far: 64, hills: 64, bark: 32, leaf: 32, pine: 32, kit: 256, needles: 64, ctile: 32, panel: 32, zinc: 64, menu: 256, terra: 32, tile: 32, boards: 32, damier: 32, mosaic: 32, stain: 64 };
+
+export function makeMaterials(THREE, renderer) {
+  const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  const tex = {};
+  for (const [name, gen] of Object.entries(GEN)) {
+    const n = SIZE[name] || Math.round((TILE[name] || 2) * PX), p = new Px(n, n);
+    gen(p, rng(0x51ed ^ name.length * 7919 ^ name.charCodeAt(0) * 104729));
+    const cv = document.createElement('canvas'); cv.width = cv.height = n;
+    cv.getContext('2d').putImageData(new ImageData(p.d, n, n), 0, 0);
+    const t = new THREE.CanvasTexture(cv);
+    t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.magFilter = THREE.NearestFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.anisotropy = aniso;
+    tex[name] = t;
+  }
+  // photo textures (CC0 scans cut down to PS1 size in photo.mjs): leaf sprigs with alpha, bark
+  for (const [name, P0] of [['leafp', LEAF], ['barkp', BARK]]) {
+    const bin = atob(P0.rgba), d = new Uint8ClampedArray(bin.length); for (let i = 0; i < bin.length; i++) d[i] = bin.charCodeAt(i);
+    const cv = document.createElement('canvas'); cv.width = P0.w; cv.height = P0.h; cv.getContext('2d').putImageData(new ImageData(d, P0.w, P0.h), 0, 0);
+    const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.magFilter = THREE.NearestFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.anisotropy = aniso; tex[name] = t;
+  }
+  // the PS1 props' shared atlas (props.mjs: CC0 scans converted to low-poly, 15-bit colour)
+  {
+    const cv = document.createElement('canvas'); cv.width = PROP_ATLAS.w; cv.height = PROP_ATLAS.h; cv.getContext('2d').putImageData(new ImageData(propAtlasRGBA(), PROP_ATLAS.w, PROP_ATLAS.h), 0, 0);
+    const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.magFilter = THREE.NearestFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.anisotropy = aniso; tex.props = t;
+  }
+  const lam = (map, extra = {}) => new THREE.MeshLambertMaterial({ map, vertexColors: true, ...extra });
+  const M = {};
+  for (const k of ['setts', 'wharf', 'flags', 'grass', 'brick', 'quay', 'stone', 'plaster', 'roof', 'door', 'wood', 'metal', 'bed', 'far', 'sandstone', 'glaze', 'glass', 'louvre']) M[k] = lam(tex[k]);
+  M.openwork = lam(tex.openwork, { alphaTest: 0.5, side: THREE.DoubleSide });
+  M.kit = lam(tex.kit, { alphaTest: 0.5 });
+  M.hills = new THREE.MeshLambertMaterial({ vertexColors: true, fog: false });      // the valley: haze baked into its colours
+  M.water = new THREE.MeshPhongMaterial({ map: tex.water, vertexColors: true, shininess: 70, specular: 0x3a4a50, transparent: true, opacity: 0.93 });
+  M.bark = new THREE.MeshLambertMaterial({ map: tex.barkp });
+  M.leafp = new THREE.MeshLambertMaterial({ map: tex.leafp, alphaTest: 0.5, side: THREE.DoubleSide });
+  M.leaf = new THREE.MeshLambertMaterial({ map: tex.leaf });
+  M.pine = new THREE.MeshLambertMaterial({ map: tex.pine });
+  M.needles = new THREE.MeshLambertMaterial({ map: tex.needles, alphaTest: 0.5, side: THREE.DoubleSide });
+  M.lamp = new THREE.MeshLambertMaterial({ map: tex.metal });
+  // interiors: unlit, the light is baked into the vertex colours (interior.mjs); shop glass is see-through
+  const basic = (map, extra = {}) => new THREE.MeshBasicMaterial({ map, vertexColors: true, ...extra });
+  for (const [k, t] of [['i_floor', 'ctile'], ['i_wall', 'plaster'], ['i_wood', 'wood'], ['i_panel', 'panel'], ['i_zinc', 'zinc'], ['i_menu', 'menu'], ['i_terra', 'terra'], ['i_tile', 'tile'], ['i_boards', 'boards'], ['i_damier', 'damier'], ['i_mosaic', 'mosaic']]) M[k] = basic(tex[t]);
+  M.i_plain = basic(null);
+  M.i_flags = basic(tex.flags);
+  M.i_ashlar = basic(tex.sandstone);                                   // the church inside: bare sandstone, its light baked
+  M.i_stain = basic(tex.stain);                                        // stained glass seen from inside: it glows
+  M.glazing = new THREE.MeshLambertMaterial({ color: 0xaebbc2, transparent: true, opacity: 0.2, depthWrite: false, side: THREE.DoubleSide });
+  M.props = new THREE.MeshLambertMaterial({ map: tex.props });
+  return { M, tex };
+}
